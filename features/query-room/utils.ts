@@ -126,12 +126,25 @@ function readLegacyThreadList(): ChatThread[] {
   ];
 }
 
-// Older versions saved a static welcome message and empty placeholder conversations.
+// Older versions saved a static welcome message and empty placeholder conversations. A reply saved
+// while it was still running was interrupted by the reload and will never finish.
 function tidyThreads(threads: ChatThread[]) {
   return threads
     .map(thread => ({
       ...thread,
-      messages: thread.messages.filter(message => message.id !== 'welcome'),
+      messages: thread.messages
+        .filter(message => message.id !== 'welcome')
+        .map(message =>
+          message.running
+            ? {
+                ...message,
+                running: false,
+                stopped: true,
+                currentStage: undefined,
+                text: message.text || 'Interrupted. Ask the question again.',
+              }
+            : message,
+        ),
     }))
     .filter(thread => thread.messages.some(message => message.role === 'user'));
 }
@@ -204,7 +217,8 @@ export function makeConnection(form: SetupForm): ConnectionProfile {
     description: form.description,
     ssl: form.ssl,
     sslRejectUnauthorized: form.sslRejectUnauthorized,
-    timeoutMs: Number(form.timeoutMs) || 30000,
+    // 0 is a valid value (no time limit), so only an empty field falls back to the default.
+    timeoutMs: form.timeoutMs.trim() ? Number(form.timeoutMs) : 30000,
     maxRows: Number(form.maxRows) || 500,
     maxResponseBytes: Number(form.maxResponseBytes) || 5000000,
     allowedObjects: form.allowedObjects
@@ -281,17 +295,31 @@ export async function consumeStream(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let finished = false;
+  const handle = (line: string) => {
+    if (!line.trim()) return;
+    const event = JSON.parse(line) as StreamEvent;
+    if (['run.completed', 'run.error', 'approval.required'].includes(event.type)) finished = true;
+    onEvent(event);
+  };
   while (true) {
     const chunk = await reader.read();
     if (chunk.done) break;
-    buffer += decoder.decode(chunk.value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-    lines.forEach(line => {
-      if (line.trim()) onEvent(JSON.parse(line) as StreamEvent);
-    });
+    // Only the new text is scanned for line breaks: a large result arrives as one long line in
+    // many chunks, and re-splitting the whole buffer each time grows quadratically.
+    const text = decoder.decode(chunk.value, { stream: true });
+    let from = 0;
+    for (let newline = text.indexOf('\n'); newline >= 0; newline = text.indexOf('\n', from)) {
+      handle(buffer + text.slice(from, newline));
+      buffer = '';
+      from = newline + 1;
+    }
+    buffer += text.slice(from);
   }
-  if (buffer.trim()) onEvent(JSON.parse(buffer) as StreamEvent);
+  handle(buffer);
+  // A server restart, host timeout or dropped connection ends the stream without a final event.
+  if (!finished)
+    throw new Error('The connection to the server closed before the request finished. Try again.');
 }
 
 export function formatCell(value: unknown) {

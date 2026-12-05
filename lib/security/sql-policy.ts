@@ -173,6 +173,9 @@ export function validateSql(
   sql: string,
   dialect: Dialect,
   allowedObjects: string[] = [],
+  // PostgreSQL resolves unqualified names through search_path, so a configured allowlist needs
+  // schema-qualified SQL. Pass false when every discovered table is allowed anyway.
+  requireQualified = dialect === 'postgresql',
 ): SqlValidation {
   const normalized = sql.trim().replace(/;\s*$/, '');
   const errors: string[] = [];
@@ -223,13 +226,69 @@ export function validateSql(
         .filter(entry => entry && entry !== '(.*)' && !cteNames.has(entry.toLowerCase())),
     ),
   ];
-  if (
-    allowedObjects.length &&
-    tables.some(table => !matchesAllowedObject(table, allowedObjects, dialect === 'postgresql'))
-  )
-    errors.push('The query references a table outside the configured allowlist.');
+  const outside = allowedObjects.length
+    ? tables.filter(table => !matchesAllowedObject(table, allowedObjects, requireQualified))
+    : [];
+  if (outside.length)
+    errors.push(
+      `The query references tables outside the allowed list: ${outside.join(', ')}.${
+        requireQualified && outside.some(table => !table.includes('.'))
+          ? ' Qualify each table with its schema, for example public.users.'
+          : ''
+      }`,
+    );
 
   return { valid: errors.length === 0, sql: normalized, tables, checks, errors };
+}
+
+/** Table qualifiers of the column references in an expression (null when unqualified). */
+function columnQualifiers(node: unknown, found: Array<string | null> = []) {
+  if (!node || typeof node !== 'object') return found;
+  if (Array.isArray(node)) {
+    node.forEach(item => columnQualifiers(item, found));
+    return found;
+  }
+  const record = node as AstNode;
+  // A subquery has its own scope; its columns say nothing about the outer join.
+  if ('ast' in record || record.type === 'select') return found;
+  if (record.type === 'column_ref') {
+    found.push(typeof record.table === 'string' ? record.table.toLowerCase() : null);
+    return found;
+  }
+  Object.values(record).forEach(value => columnQualifiers(value, found));
+  return found;
+}
+
+/**
+ * Joined tables whose ON condition uses other tables' columns but none of its own, such as
+ * `JOIN doctors d ON b.id = (SELECT ...)`. That pairs every row with every row of the joined table
+ * and silently multiplies counts and totals. `ON true`, USING and unqualified columns are left alone.
+ */
+export function detachedJoins(sql: string, dialect: Dialect) {
+  let ast: SelectAst | undefined;
+  try {
+    ast = parseSelect(sql, dialect).ast;
+  } catch {
+    return [];
+  }
+  const detached: string[] = [];
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) return node.forEach(visit);
+    const record = node as AstNode;
+    if (Array.isArray(record.from))
+      for (const item of record.from as AstNode[]) {
+        const names = [item.as, item.table].filter(name => typeof name === 'string') as string[];
+        if (!item.on || !names.length) continue;
+        const qualifiers = columnQualifiers(item.on);
+        const own = names.map(name => name.toLowerCase());
+        if (qualifiers.length && qualifiers.every(table => table !== null && !own.includes(table)))
+          detached.push(names[0]);
+      }
+    Object.values(record).forEach(visit);
+  };
+  visit(ast);
+  return detached;
 }
 
 /**

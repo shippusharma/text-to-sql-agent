@@ -1,5 +1,19 @@
 import { describe, expect, test } from 'bun:test';
-import { boundRows } from './result';
+import { boundRows, toRecords } from './result';
+
+test('keeps every value when columns share a name', () => {
+  const result = toRecords(
+    [{ name: 'id' }, { name: 'id' }, { name: 'id_2' }, { name: 'name', type: 'text' }],
+    [[1, 2, 3, 'Asha']],
+  );
+  expect(result.columns).toEqual([
+    { name: 'id' },
+    { name: 'id_2' },
+    { name: 'id_2_2' },
+    { name: 'name', type: 'text' },
+  ]);
+  expect(result.rows).toEqual([{ id: 1, id_2: 2, id_2_2: 3, name: 'Asha' }]);
+});
 
 const columns = [{ name: 'id' }];
 

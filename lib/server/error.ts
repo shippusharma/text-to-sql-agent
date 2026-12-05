@@ -68,10 +68,15 @@ export function safeAgentError(error: unknown, stage?: string) {
 
   const { name, message, status } = errorMetadata(error);
   const detail = `${name} ${message}`.toLowerCase();
+  const timedOut = /timeouterror|timed out|timeout/.test(detail);
   if (DATABASE_STAGES.has(stage ?? ''))
-    return 'The database connection failed while reading its schema. Check the saved connection and the server network access.';
+    return timedOut
+      ? 'Reading from the database took longer than the query timeout. Try again, raise "Query timeout (ms)" (0 removes the limit), or restrict the allowed tables.'
+      : 'The database connection failed while reading its schema. Check the saved connection and the server network access.';
   const modelError = safeModelError(detail, status);
   if (modelError) return modelError;
+  if (MODEL_STAGES.has(stage ?? '') && timedOut)
+    return 'The model took too long to respond. Try again, ask a narrower question, restrict the allowed tables to shrink the schema, or choose a faster model.';
   if (
     MODEL_STAGES.has(stage ?? '') &&
     /fetch failed|econn|enotfound|etimedout|network|socket|timeout/.test(detail)

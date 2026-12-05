@@ -7,7 +7,14 @@ const sharedConnection = {
   description: z.string().max(240).default(''),
   ssl: z.boolean().default(false),
   sslRejectUnauthorized: z.boolean().default(true),
-  timeoutMs: z.number().int().min(1000).max(120000).default(30000),
+  // Query time limit; 0 lets long queries run until they finish or the run is stopped.
+  timeoutMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(86_400_000)
+    .refine(ms => ms === 0 || ms >= 1000, 'Use 0 for no time limit, or at least 1000 ms.')
+    .default(30000),
   maxRows: z.number().int().min(1).max(10000).default(500),
   maxResponseBytes: z.number().int().min(10000).max(50000000).default(5000000),
   allowedObjects: z.array(z.string().min(1).max(255)).max(200).default([]),
@@ -76,16 +83,26 @@ export type SchemaSnapshot = {
   fingerprint: string;
 };
 
+// Longest question or SQL accepted, so large pasted or generated queries still fit.
+export const MAX_SQL_LENGTH = 100_000;
+
+// Clipped rather than rejected: one long earlier turn must not break every later follow-up.
+const clipped = (length: number) =>
+  z
+    .string()
+    .max(MAX_SQL_LENGTH)
+    .transform(text => text.slice(0, length));
+
 // Earlier turns of the same conversation: the question and the SQL that answered it. Query
 // results are never included, so the model still never sees your data.
 const historyTurnSchema = z.object({
-  question: z.string().max(4000),
-  sql: z.string().max(20000).optional(),
+  question: clipped(4000),
+  sql: clipped(20000).optional(),
 });
 export type HistoryTurn = z.infer<typeof historyTurnSchema>;
 
 export const runRequestSchema = z.object({
-  question: z.string().trim().min(2).max(20000),
+  question: z.string().trim().min(2).max(MAX_SQL_LENGTH),
   connection: connectionProfileSchema,
   model: modelProfileSchema,
   threadId: z.string().min(8).max(120),
@@ -97,8 +114,9 @@ export const resumeRequestSchema = z.object({
   runId: z.string().min(8).max(120),
   decision: z.enum(['approve', 'reject', 'edit']),
   // The browser holds the pending SQL; the server validates it again before running anything.
-  sql: z.string().max(20000).optional(),
-  explanation: z.string().max(4000).optional(),
+  sql: z.string().max(MAX_SQL_LENGTH).optional(),
+  // Written by the model, so its length is not under the user's control.
+  explanation: clipped(4000).optional(),
   connection: connectionProfileSchema,
 });
 

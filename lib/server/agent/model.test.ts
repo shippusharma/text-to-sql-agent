@@ -62,6 +62,20 @@ describe('model capability check', () => {
     const tools = requestBody?.tools as Array<{ function?: { strict?: boolean; name?: string } }>;
     expect(tools[0]?.function?.name).toBe('text_to_sql_draft');
     expect(tools[0]?.function?.strict).toBeUndefined();
+    expect(requestBody?.temperature).toBe(0);
+  });
+
+  test('leaves the temperature at its default for reasoning models', async () => {
+    let requestBody: Record<string, unknown> | undefined;
+    globalThis.fetch = async (_input, init) => {
+      requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ error: { message: 'stop' } }, { status: 400 });
+    };
+    await testModel({ provider: 'openai', model: 'gpt-5-mini', apiKey: 'k', temperature: 0 }).catch(
+      () => undefined,
+    );
+    expect(requestBody).toBeDefined();
+    expect(requestBody).not.toHaveProperty('temperature');
   });
 
   test('rejects custom model endpoints outside the server allowlist', async () => {

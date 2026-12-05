@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { enforceRowLimit, matchesAllowedObject, validateSql } from './sql-policy';
+import { detachedJoins, enforceRowLimit, matchesAllowedObject, validateSql } from './sql-policy';
 
 describe('read-only SQL policy', () => {
   test('accepts an allowlisted select', () => {
@@ -19,8 +19,18 @@ describe('read-only SQL policy', () => {
   });
 
   test('requires qualified SQL for a qualified allowlist entry', () => {
-    expect(validateSql('SELECT id FROM users', 'postgresql', ['public.users']).valid).toBe(false);
+    const result = validateSql('SELECT id FROM users', 'postgresql', ['public.users']);
+    expect(result.valid).toBe(false);
+    expect(result.errors.join(' ')).toContain('outside the allowed list: users. Qualify');
     expect(validateSql('SELECT id FROM users', 'mysql', ['analytics.users']).valid).toBe(true);
+  });
+
+  test('accepts unqualified PostgreSQL tables when every discovered table is allowed', () => {
+    const discovered = ['public.users', 'audit.events'];
+    expect(validateSql('SELECT id FROM users', 'postgresql', discovered, false).valid).toBe(true);
+    const unknown = validateSql('SELECT id FROM userz', 'postgresql', discovered, false);
+    expect(unknown.valid).toBe(false);
+    expect(unknown.errors.join(' ')).not.toContain('Qualify');
   });
 
   test('does not treat a CTE name as a database table', () => {
@@ -162,5 +172,31 @@ describe('row limit enforcement', () => {
     expect(enforceRowLimit('SELECT * FROM users;', 'sqlite', 5)).toBe(
       'SELECT * FROM users\nLIMIT 5',
     );
+  });
+});
+
+describe('detached joins', () => {
+  test('finds a join whose ON condition never uses the joined table', () => {
+    const sql =
+      'SELECT d.name, SUM(b.amount) FROM bills b JOIN "Doctor" d ON b.appointment_id = (SELECT a.id FROM appointments a WHERE a.id = b.appointment_id) GROUP BY d.name';
+    expect(detachedJoins(sql, 'postgresql')).toEqual(['d']);
+  });
+
+  test('accepts ordinary, qualified, derived-table and nested joins', () => {
+    expect(
+      detachedJoins(
+        'WITH t AS (SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id) SELECT * FROM public.users JOIN public.roles ON public.users.role_id = public.roles.id JOIN (SELECT user_id, COUNT(*) n FROM orders GROUP BY user_id) o ON o.user_id = users.id JOIN t ON t.id = users.id',
+        'postgresql',
+      ),
+    ).toEqual([]);
+  });
+
+  test('leaves intentional cross joins, USING and unqualified columns alone', () => {
+    expect(
+      detachedJoins(
+        'SELECT * FROM users u JOIN settings s ON 1 = 1 JOIN orders USING (id) JOIN roles ON role_id = u.role_id',
+        'mysql',
+      ),
+    ).toEqual([]);
   });
 });

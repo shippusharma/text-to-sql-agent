@@ -17,3 +17,7 @@
 .claude
 docs
 dummy
+.next
+.husky
+data
+ORACLE.md
