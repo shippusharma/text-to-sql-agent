@@ -45,3 +45,7 @@ next-env.d.ts
 .husky
 
 dummy
+ORACLE.md
+
+# SQLite files mounted into the Docker container
+/data

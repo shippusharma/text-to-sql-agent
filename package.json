@@ -4,9 +4,9 @@
   "description": "",
   "private": true,
   "engines": {
-    "node": ">=24"
+    "node": ">=26"
   },
-  "packageManager": "bun@1.4.2",
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -23,7 +23,7 @@
     "cleanup": "rm -rf node_modules .next *.tsbuildinfo .husky logs",
     "verify": "bun run typecheck && bun run format:check && bun run lint && bun run build",
     "cid": "bun run cleanup && bun install && bun run verify",
-    "bun:cleanup": "bun update && bun prune && bun dedupe && bun audit fix"
+    "bun:cleanup": "bun update && bun prune && bun dedupe && bun audit fix --ignore=GHSA-c6wh-w8c3-cv3g"
   },
   "lint-staged": {
     "**/*.{jsx,tsx,js,cjs,mjs,ts,cts,mts,json,jsonc,md}": [
@@ -32,42 +32,43 @@
     ]
   },
   "dependencies": {
-    "@langchain/langgraph": "^1.4.21",
-    "@langchain/openai": "^1.6.2",
-    "better-sqlite3": "^13.0.3",
+    "@langchain/langgraph": "^1.7.7",
+    "@langchain/openai": "^1.8.6",
+    "better-sqlite3": "^13.2.0",
     "exceljs": "^4.4.0",
-    "lucide-react": "^1.52.0",
-    "motion": "^14.0.0",
-    "mysql2": "^3.24.5",
-    "next": "16.4.0",
+    "lucide-react": "^1.88.0",
+    "motion": "^15.0.1",
+    "mysql2": "^3.26.1",
+    "next": "16.5.0",
     "node-sql-parser": "^5.4.0",
     "pg": "^8.23.1",
-    "react": "19.3.0",
-    "react-dom": "19.3.0",
-    "zod": "^4.6.5"
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@tailwindcss/postcss": "^4.3.3",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^26.6.4",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "babel-plugin-react-compiler": "^1.0.0",
-    "eslint": "^10.12.0",
-    "eslint-config-next": "16.4.0",
-    "eslint-config-prettier": "^10.1.8",
-    "eslint-plugin-prettier": "^5.5.6",
+    "eslint": "^10.16.0",
+    "eslint-config-next": "16.5.0",
+    "eslint-config-prettier": "^10.1.9",
+    "eslint-plugin-prettier": "^5.5.7",
     "eslint-plugin-react": "^7.37.5",
-    "globals": "^17.13.0",
+    "globals": "^17.15.0",
     "husky": "^9.1.7",
-    "lint-staged": "^17.6.0",
-    "prettier": "^3.9.9",
+    "lint-staged": "^17.6.3",
+    "prettier": "^3.10.2",
     "prettier-plugin-tailwindcss": "^0.8.1",
-    "tailwindcss": "^4.3.3",
+    "tailwindcss": "^4.3.5",
     "typescript": "6.0.3",
-    "typescript-eslint": "^8.71.1"
+    "typescript-eslint": "^8.74.0"
   },
   "ignoreScripts": [
     "sharp",

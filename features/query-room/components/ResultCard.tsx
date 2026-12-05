@@ -151,8 +151,8 @@ export default function ResultCard({ result, sql }: { result: QueryResult; sql?:
       {result.truncated && (
         <div className='result-note'>
           <CircleAlert size={13} />
-          Showing the first {result.rowCount} rows. The result was cut at the configured row or size
-          limit.
+          Showing the first {result.rowCount} rows. The result reached the configured row or size
+          limit, so there may be more.
         </div>
       )}
     </section>

@@ -1,6 +1,7 @@
 import { ArrowUp, Database, Lock, Menu, Plus, Square, Trash2, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type RefObject } from 'react';
+import { MAX_SQL_LENGTH } from '@/lib/types';
 import type { ChatMessage, ChatThread, StoredProfiles } from '../types';
 import ChatThreadItem from './ChatThreadItem';
 import Logo from '@/features/shared/Logo';
@@ -230,7 +231,7 @@ export default function ChatScreen({
               placeholder='Ask a question or paste a SELECT query…'
               aria-label='Question'
               rows={1}
-              maxLength={20000}
+              maxLength={MAX_SQL_LENGTH}
               disabled={busy}
             />
             {busy ? (

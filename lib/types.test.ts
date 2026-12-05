@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { connectionProfileSchema, modelProfileSchema } from './types';
+import { connectionProfileSchema, modelProfileSchema, runRequestSchema } from './types';
 
 const profile = {
   provider: 'openai' as const,
@@ -51,4 +51,22 @@ test('database TLS certificate verification defaults to enabled', () => {
     ssl: true,
   });
   expect(parsed.sslRejectUnauthorized).toBe(true);
+});
+
+test('clips a long earlier question instead of rejecting the follow-up', () => {
+  const parsed = runRequestSchema.parse({
+    question: 'and their orders?',
+    connection: { dialect: 'sqlite', name: 'test', path: '/tmp/test.sqlite' },
+    model: profile,
+    threadId: 'thread-12345678',
+    history: [{ question: `SELECT ${'x'.repeat(5000)}`, sql: 'SELECT 1' }],
+  });
+  expect(parsed.history[0]?.question).toHaveLength(4000);
+});
+
+test('accepts 0 as no query time limit and rejects tiny limits', () => {
+  const base = { dialect: 'sqlite', name: 'test', path: '/tmp/test.sqlite' };
+  expect(connectionProfileSchema.safeParse({ ...base, timeoutMs: 0 }).success).toBe(true);
+  expect(connectionProfileSchema.safeParse({ ...base, timeoutMs: 3_600_000 }).success).toBe(true);
+  expect(connectionProfileSchema.safeParse({ ...base, timeoutMs: 500 }).success).toBe(false);
 });

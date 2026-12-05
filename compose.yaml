@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    image: queryroom
+    restart: unless-stopped
+    ports:
+      # Only this machine by default. Set APP_HOST=0.0.0.0 (and APP_BASIC_AUTH) to expose it.
+      - '${APP_HOST:-127.0.0.1}:${APP_PORT:-3000}:3000'
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Fixed so values in .env (e.g. NODE_ENV=development) cannot change how the image runs.
+      NODE_ENV: production
+      PORT: 3000
+      SQLITE_ALLOWED_DIRS: ${SQLITE_ALLOWED_DIRS:-/data}
+    volumes:
+      # SQLite files go in ./data and are entered as /data/<file> in the app.
+      - ./data:/data
+    extra_hosts:
+      # Databases on this machine are reached as host.docker.internal (needed on Linux).
+      - 'host.docker.internal:host-gateway'

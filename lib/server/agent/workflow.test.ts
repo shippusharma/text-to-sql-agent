@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { validateSql } from '../../security/sql-policy';
 import type { Draft } from './state';
 import { createDraftGraph, MAX_REPAIR_ATTEMPTS } from './workflow';
 
@@ -21,8 +22,7 @@ describe('LangGraph SQL drafting workflow', () => {
     let repairs = 0;
     const graph = createDraftGraph({
       question: 'Show user IDs',
-      dialect: 'sqlite',
-      allowed: ['users'],
+      check: async sql => validateSql(sql, 'sqlite', ['users']),
       generate: async () => generations.shift()!,
       onRepair: () => repairs++,
     });
@@ -35,12 +35,45 @@ describe('LangGraph SQL drafting workflow', () => {
     expect(repairs).toBe(1);
   });
 
+  test('sends a database rejection back to the model to correct', async () => {
+    const generations = [
+      draft('SELECT firstName FROM patients'),
+      draft('SELECT "firstName" FROM patients'),
+    ];
+    const rejected: string[][] = [];
+    const graph = createDraftGraph({
+      question: 'Show patient names',
+      check: async sql => {
+        const validation = validateSql(sql, 'postgresql', ['public.patients'], false);
+        return sql.includes('"firstName"')
+          ? validation
+          : {
+              ...validation,
+              valid: false,
+              errors: ['The database rejected the query: column "firstname" does not exist'],
+            };
+      },
+      generate: async problem => {
+        if (problem) rejected.push(problem.errors);
+        return generations.shift()!;
+      },
+      onRepair: () => {},
+    });
+
+    const result = await graph.invoke(initialState);
+
+    expect(rejected).toEqual([
+      ['The database rejected the query: column "firstname" does not exist'],
+    ]);
+    expect(result.validation.valid).toBe(true);
+    expect(result.draft.sql).toBe('SELECT "firstName" FROM patients');
+  });
+
   test('stops after the configured number of repairs', async () => {
     let generations = 0;
     const graph = createDraftGraph({
       question: 'Show user IDs',
-      dialect: 'sqlite',
-      allowed: ['users'],
+      check: async sql => validateSql(sql, 'sqlite', ['users']),
       generate: async () => {
         generations++;
         return draft('DELETE FROM users');
@@ -60,8 +93,7 @@ describe('LangGraph SQL drafting workflow', () => {
     let generations = 0;
     const graph = createDraftGraph({
       question: 'Tell me a joke',
-      dialect: 'sqlite',
-      allowed: ['users'],
+      check: async sql => validateSql(sql, 'sqlite', ['users']),
       generate: async () => {
         generations++;
         return draft('', false);

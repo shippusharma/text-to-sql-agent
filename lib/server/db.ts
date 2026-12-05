@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -9,12 +10,16 @@ import {
   type SchemaSnapshot,
 } from '../types';
 import { UserFacingError } from './error';
-import { boundRows } from './result';
+import { boundRows, toRecords } from './result';
 
 type PostgresProfile = Extract<ConnectionProfile, { dialect: 'postgresql' }>;
 type MysqlProfile = Extract<ConnectionProfile, { dialect: 'mysql' }>;
 type SqliteProfile = Extract<ConnectionProfile, { dialect: 'sqlite' }>;
 
+// Connecting is bounded separately so a query time limit of 0 (none) never waits on a dead host.
+const CONNECT_TIMEOUT_MS = 30_000;
+// Planning a query for the pre-approval check is fast; this only guards against a stuck server.
+const PLAN_TIMEOUT_MS = 10_000;
 const SCHEMA_CACHE_TTL_MS = 60_000;
 const SCHEMA_CACHE_MAX_ENTRIES = 20;
 const schemaCache = new Map<string, { expiresAt: number; snapshot: SchemaSnapshot }>();
@@ -70,8 +75,81 @@ async function openSqlite(profile: SqliteProfile) {
   return new Database(profile.path, { readonly: true, fileMustExist: true });
 }
 
+type SqliteResult = { columns: QueryColumn[]; values: unknown[][] };
+
+// Runs in a child process: it opens the file read-only, runs each statement and sends back rows as
+// arrays. better-sqlite3 resolves from the working directory (the standalone server chdirs there).
+const SQLITE_RUNNER = `
+process.once('message', ({ path, statements }) => {
+  try {
+    const db = new (require('better-sqlite3'))(path, { readonly: true, fileMustExist: true });
+    db.pragma('query_only = ON');
+    const results = statements.map(sql => {
+      const statement = db.prepare(sql).raw(true);
+      const columns = statement.columns().map(c => (c.type ? { name: c.name, type: c.type } : { name: c.name }));
+      return { columns, values: statement.all() };
+    });
+    process.send({ results });
+  } catch (error) {
+    process.send({ error: { message: String(error && error.message), code: error && error.code } });
+  }
+});`;
+
+/**
+ * Runs SQLite statements in a child process. better-sqlite3 is synchronous and a running SQLite
+ * query cannot be interrupted from JavaScript, so in-process it would block the whole server; a
+ * child process keeps the server responsive and is killed at the time limit or when stopped.
+ */
+function runSqlite(profile: SqliteProfile, statements: string[], signal?: AbortSignal) {
+  return new Promise<SqliteResult[]>((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', SQLITE_RUNNER], {
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
+    const finish = (error: unknown, results?: SqliteResult[]) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      child.removeAllListeners();
+      child.kill();
+      if (error) reject(error);
+      else resolve(results ?? []);
+    };
+    const onAbort = () => finish(abortError());
+    const timer = profile.timeoutMs
+      ? setTimeout(
+          () =>
+            finish(
+              Object.assign(new Error('The SQLite query reached the query timeout.'), {
+                code: 'SQLITE_QUERY_TIMEOUT',
+              }),
+            ),
+          profile.timeoutMs,
+        )
+      : undefined;
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.once('message', message => {
+      const reply = message as {
+        results?: SqliteResult[];
+        error?: { message: string; code?: string };
+      };
+      if (reply.error)
+        finish(Object.assign(new Error(reply.error.message), { code: reply.error.code }));
+      else finish(undefined, reply.results);
+    });
+    child.once('error', finish);
+    child.once('exit', code =>
+      finish(new Error(`The SQLite query process exited (code ${code}).`)),
+    );
+    child.send({ path: profile.path, statements });
+  });
+}
+
+// date, timestamp, timestamptz, interval and their arrays are returned as the database writes them.
+// node-postgres would parse them into JavaScript dates in the server's time zone and send them as
+// UTC, so east of UTC a DATE showed the previous day and a TIMESTAMP a shifted time.
+const PG_TEXT_TYPES = new Set([1082, 1114, 1184, 1186, 1182, 1115, 1185, 1187]);
+
 async function openPostgres(profile: PostgresProfile) {
-  const { Client } = await import('pg');
+  const { Client, types } = await import('pg');
   const client = new Client({
     host: profile.host,
     port: profile.port,
@@ -79,8 +157,13 @@ async function openPostgres(profile: PostgresProfile) {
     user: profile.username,
     password: profile.password,
     ssl: profile.ssl ? { rejectUnauthorized: profile.sslRejectUnauthorized } : undefined,
-    connectionTimeoutMillis: profile.timeoutMs,
-    query_timeout: profile.timeoutMs + 5_000,
+    connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+    // A client-side backstop a little after statement_timeout; none when there is no time limit.
+    query_timeout: profile.timeoutMs ? profile.timeoutMs + 5_000 : undefined,
+    types: {
+      getTypeParser: (oid, format) =>
+        PG_TEXT_TYPES.has(oid) ? (value: string) => value : types.getTypeParser(oid, format),
+    },
   });
   await client.connect();
   return client;
@@ -88,15 +171,29 @@ async function openPostgres(profile: PostgresProfile) {
 
 async function openMysql(profile: MysqlProfile) {
   const mysql = await import('mysql2/promise');
-  return mysql.createConnection({
-    host: profile.host,
-    port: profile.port,
-    database: profile.database,
-    user: profile.username,
-    password: profile.password,
-    ssl: profile.ssl ? { rejectUnauthorized: profile.sslRejectUnauthorized } : undefined,
-    connectTimeout: profile.timeoutMs,
-  });
+  try {
+    return await mysql.createConnection({
+      host: profile.host,
+      port: profile.port,
+      database: profile.database,
+      user: profile.username,
+      password: profile.password,
+      ssl: profile.ssl ? { rejectUnauthorized: profile.sslRejectUnauthorized } : undefined,
+      connectTimeout: CONNECT_TIMEOUT_MS,
+      // Dates as the database writes them (not shifted through the server's time zone), and
+      // BIGINT values beyond JavaScript's safe range as exact strings.
+      dateStrings: true,
+      supportBigNumbers: true,
+    });
+  } catch (error) {
+    // MySQL 8's default sign-in needs TLS whenever the server has no cached login for the user
+    // (e.g. after a restart), so plain connections work only some of the time.
+    if ((error as { code?: unknown }).code === 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED')
+      throw new UserFacingError(
+        'This MySQL server signs in with caching_sha2_password, which needs an encrypted connection. Turn on "Use SSL" in the database settings; if the server uses its default self-signed certificate, also turn off "Verify TLS certificate".',
+      );
+    throw error;
+  }
 }
 
 export async function healthCheck(input: ConnectionProfile) {
@@ -278,34 +375,41 @@ export type TableRowCount = { schema: string | null; table: string; rows: number
 /**
  * Row counts per table. PostgreSQL and MySQL use the planner's statistics, which return instantly
  * (exact COUNT(*) scans every table and easily exceeds the query timeout on real databases).
- * SQLite files are local, so they are counted exactly.
+ * SQLite has no such statistics, so its tables are counted exactly, under the query time limit.
  */
 export async function tableRowCounts(
   input: ConnectionProfile,
+  signal?: AbortSignal,
 ): Promise<{ estimated: boolean; counts: TableRowCount[] }> {
   const profile = assertProfile(input);
 
   if (profile.dialect === 'sqlite') {
     const db = await openSqlite(profile);
+    let names: string[];
     try {
-      const names = db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-        )
-        .all() as Array<{ name: string }>;
-      const counts = names.map(({ name }) => ({
-        schema: null,
-        table: name,
-        rows: (
-          db.prepare(`SELECT COUNT(*) AS n FROM ${quoteIdentifier(name, 'sqlite')}`).get() as {
-            n: number;
-          }
-        ).n,
-      }));
-      return { estimated: false, counts };
+      names = (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+      ).map(({ name }) => name);
     } finally {
       db.close();
     }
+    const results = await runSqlite(
+      profile,
+      names.map(name => `SELECT COUNT(*) FROM ${quoteIdentifier(name, 'sqlite')}`),
+      signal,
+    );
+    return {
+      estimated: false,
+      counts: names.map((table, index) => ({
+        schema: null,
+        table,
+        rows: Number(results[index]?.values[0]?.[0]),
+      })),
+    };
   }
 
   if (profile.dialect === 'postgresql') {
@@ -375,7 +479,7 @@ async function setMysqlTimeout(
     try {
       await connection.query(`SET SESSION max_statement_time = ${Math.ceil(timeoutMs / 1000)}`);
     } catch {
-      // Older servers support neither variable; the connection timeout still applies.
+      // Older servers support neither variable; the client-side query timeout still applies.
     }
   }
 }
@@ -386,6 +490,7 @@ function isStatementTimeout(error: unknown) {
   return (
     code === '57014' || // PostgreSQL query_canceled (statement_timeout)
     code === 'PROTOCOL_SEQUENCE_TIMEOUT' || // mysql2 client-side query timeout
+    code === 'SQLITE_QUERY_TIMEOUT' || // the SQLite child process was stopped at the time limit
     errno === 3024 || // MySQL ER_QUERY_TIMEOUT (max_execution_time)
     errno === 1969 || // MariaDB ER_STATEMENT_TIMEOUT (max_statement_time)
     (typeof message === 'string' &&
@@ -403,6 +508,87 @@ function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw abortError();
 }
 
+// Closing the socket alone leaves a running query working on the server, so a stopped run asks
+// the database to cancel it from a second connection (allowed for the session's own user).
+async function cancelPostgres(profile: PostgresProfile, pid: number) {
+  const client = await openPostgres(profile);
+  try {
+    await client.query('SELECT pg_cancel_backend($1)', [pid]);
+  } finally {
+    await client.end();
+  }
+}
+
+async function cancelMysql(profile: MysqlProfile, threadId: number) {
+  const connection = await openMysql(profile);
+  try {
+    await connection.query(`KILL QUERY ${Math.trunc(threadId)}`);
+  } finally {
+    await connection.end();
+  }
+}
+
+// SQLSTATE classes that mean the SQL itself is wrong: data exception, integrity (MySQL reports
+// ambiguous columns this way), feature not supported, syntax error or access rule violation.
+const SQL_ERROR_CLASSES = ['22', '23', '0A', '42'];
+
+function sqlErrorMessage(error: unknown, dialect: ConnectionProfile['dialect']) {
+  if (!error || typeof error !== 'object') return undefined;
+  const { code, sqlState, message, hint } = error as {
+    code?: unknown;
+    sqlState?: unknown;
+    message?: unknown;
+    hint?: unknown;
+  };
+  if (typeof message !== 'string') return undefined;
+  if (dialect === 'sqlite') return code === 'SQLITE_ERROR' ? message : undefined;
+  const state = String((dialect === 'mysql' ? sqlState : code) ?? '');
+  if (!SQL_ERROR_CLASSES.some(prefix => state.startsWith(prefix))) return undefined;
+  // PostgreSQL's hint often names the right column, e.g. `Perhaps you meant "patients.firstName"`.
+  return typeof hint === 'string' ? `${message}. ${hint}` : message;
+}
+
+/**
+ * Plans the query without running it (EXPLAIN; SQLite compiles it), so unknown tables or columns,
+ * missing quotes and broken joins surface before approval. Returns the database's message when the
+ * SQL itself is wrong; any other failure (network, time limit) is left to the approved run.
+ */
+export async function explainError(input: ConnectionProfile, sql: string) {
+  const profile = assertProfile(input);
+  try {
+    if (profile.dialect === 'sqlite') {
+      const db = await openSqlite(profile);
+      try {
+        db.prepare(sql);
+      } finally {
+        db.close();
+      }
+    } else if (profile.dialect === 'postgresql') {
+      const client = await openPostgres(profile);
+      try {
+        await client.query('BEGIN READ ONLY');
+        await client.query(`SET LOCAL statement_timeout = ${PLAN_TIMEOUT_MS}`);
+        await client.query(`EXPLAIN ${sql}`);
+      } finally {
+        await client.end().catch(() => undefined);
+      }
+    } else {
+      const connection = await openMysql(profile);
+      try {
+        await setMysqlTimeout(connection, PLAN_TIMEOUT_MS);
+        await connection.query('SET TRANSACTION READ ONLY');
+        await connection.beginTransaction();
+        await connection.query(`EXPLAIN ${sql}`);
+      } finally {
+        await connection.end().catch(() => undefined);
+      }
+    }
+    return undefined;
+  } catch (error) {
+    return sqlErrorMessage(error, profile.dialect);
+  }
+}
+
 /** Runs an approved query, turning a timeout into an explanation the user can act on. */
 export async function executeReadOnly(
   input: ConnectionProfile,
@@ -412,10 +598,12 @@ export async function executeReadOnly(
   try {
     return await runReadOnly(input, sql, signal);
   } catch (error) {
-    if (!isStatementTimeout(error)) throw error;
+    if (!input.timeoutMs || !isStatementTimeout(error)) throw error;
     const seconds = Math.round(input.timeoutMs / 1000);
+    // eslint-disable-next-line no-console
+    console.warn(`[query] ${input.dialect} query stopped by the ${seconds}s query timeout`);
     throw new UserFacingError(
-      `The database stopped this query after ${seconds}s because it exceeded the query timeout. Try a narrower question (fewer tables, a filter or a date range), or raise "Query timeout (ms)" in the database settings.`,
+      `The database stopped this query after ${seconds}s because it reached the query timeout. Narrow the question (fewer tables, a filter or a date range), or raise "Query timeout (ms)" in the database settings (0 removes the limit).`,
     );
   }
 }
@@ -424,33 +612,28 @@ async function runReadOnly(input: ConnectionProfile, sql: string, signal?: Abort
   throwIfAborted(signal);
   const profile = assertProfile(input);
   const started = performance.now();
-  let rows: Record<string, unknown>[];
+  // Rows are read as arrays so columns that share a name keep their own values.
+  let values: unknown[][];
   let columns: QueryColumn[];
 
   if (profile.dialect === 'sqlite') {
-    const db = await openSqlite(profile);
-    try {
-      db.pragma('query_only = ON');
-      const statement = db.prepare(sql);
-      columns = statement.columns().map(column => ({
-        name: column.name,
-        ...(column.type ? { type: column.type } : {}),
-      }));
-      rows = statement.all() as Record<string, unknown>[];
-      throwIfAborted(signal);
-    } finally {
-      db.close();
-    }
+    [{ columns, values }] = await runSqlite(profile, [sql], signal);
   } else if (profile.dialect === 'postgresql') {
     const client = await openPostgres(profile);
-    const abort = () => void client.end().catch(() => undefined);
+    let pid: number | undefined;
+    const abort = () =>
+      void (pid === undefined ? Promise.resolve() : cancelPostgres(profile, pid))
+        .catch(() => undefined)
+        .finally(() => client.end().catch(() => undefined));
     signal?.addEventListener('abort', abort, { once: true });
     try {
       throwIfAborted(signal);
+      pid = (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
       await client.query('BEGIN READ ONLY');
+      // 0 disables the limit.
       await client.query(`SET LOCAL statement_timeout = ${Math.round(profile.timeoutMs)}`);
-      const response = await client.query(sql);
-      rows = response.rows as Record<string, unknown>[];
+      const response = await client.query({ text: sql, rowMode: 'array' });
+      values = response.rows as unknown[][];
       columns = response.fields.map(field => ({
         name: field.name,
         type: String(field.dataTypeID),
@@ -466,15 +649,23 @@ async function runReadOnly(input: ConnectionProfile, sql: string, signal?: Abort
     }
   } else {
     const connection = await openMysql(profile);
-    const abort = () => connection.destroy();
+    const abort = () =>
+      void cancelMysql(profile, connection.threadId)
+        .catch(() => undefined)
+        .finally(() => connection.destroy());
     signal?.addEventListener('abort', abort, { once: true });
     try {
       throwIfAborted(signal);
+      // 0 disables the limit.
       await setMysqlTimeout(connection, profile.timeoutMs);
       await connection.query('SET TRANSACTION READ ONLY');
       await connection.beginTransaction();
-      const [resultRows, fields] = await connection.query({ sql, timeout: profile.timeoutMs });
-      rows = resultRows as Record<string, unknown>[];
+      const [resultRows, fields] = await connection.query({
+        sql,
+        timeout: profile.timeoutMs || undefined,
+        rowsAsArray: true,
+      });
+      values = resultRows as unknown[][];
       columns = (fields as Array<{ name: string }>).map(field => ({ name: field.name }));
       await connection.rollback();
       throwIfAborted(signal);
@@ -483,13 +674,15 @@ async function runReadOnly(input: ConnectionProfile, sql: string, signal?: Abort
       throw error;
     } finally {
       signal?.removeEventListener('abort', abort);
-      if (connection.state !== 'disconnected') await connection.end().catch(() => undefined);
+      // Resolves even after destroy(); mysql2's promise connection has no usable `state`.
+      await connection.end().catch(() => undefined);
     }
   }
 
+  const records = toRecords(columns, values);
   return boundRows(
-    rows,
-    columns,
+    records.rows,
+    records.columns,
     profile.maxRows,
     profile.maxResponseBytes,
     Math.round(performance.now() - started),

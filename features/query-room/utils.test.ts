@@ -1,8 +1,15 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { generateDataKey } from '@/lib/security/vault';
 import { LEGACY_STORAGE_KEYS, STORAGE_KEYS } from '@/lib/storage';
 import type { ChatThread } from './types';
-import { escapeCsvCell, loadThreads, saveThreads } from './utils';
+import {
+  consumeStream,
+  escapeCsvCell,
+  initialSetup,
+  loadThreads,
+  makeConnection,
+  saveThreads,
+} from './utils';
 
 // Minimal localStorage with a size quota, like a browser's.
 class QuotaStorage {
@@ -105,6 +112,70 @@ describe('encrypted chat history', () => {
     expect(await saving).toBe(false);
     expect(storage.getItem(STORAGE_KEYS.threads)).toBeNull();
   });
+
+  test('marks a reply saved mid-run as interrupted', async () => {
+    const key = generateDataKey();
+    const saved = thread();
+    saved.messages.push({
+      id: 'a2',
+      role: 'assistant',
+      running: true,
+      currentStage: 'Drafting SQL',
+    });
+    await saveThreads([saved], key);
+
+    const [loaded] = await loadThreads(key);
+    expect(loaded.messages[2]).toMatchObject({
+      running: false,
+      stopped: true,
+      text: 'Interrupted. Ask the question again.',
+    });
+    expect(loaded.messages[2].currentStage).toBeUndefined();
+  });
+});
+
+describe('consumeStream', () => {
+  const originalFetch = globalThis.fetch;
+  const respondWith = (body: string) => {
+    globalThis.fetch = (async () => new Response(body)) as unknown as typeof fetch;
+  };
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('delivers every event of a finished stream', async () => {
+    respondWith('{"type":"run.started","runId":"r1"}\n{"type":"run.completed","answer":"ok"}');
+    const events: string[] = [];
+    await consumeStream('/api/agent/run', {}, event => events.push(event.type));
+    expect(events).toEqual(['run.started', 'run.completed']);
+  });
+
+  test('joins events split across chunks and skips keep-alive lines', async () => {
+    const chunks = [
+      '{"type":"run.st',
+      'arted","runId":"r1"}\n\n\n{"type":"run.comp',
+      'leted","answer":"ok"}\n',
+    ];
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            chunks.forEach(chunk => controller.enqueue(new TextEncoder().encode(chunk)));
+            controller.close();
+          },
+        }),
+      )) as unknown as typeof fetch;
+    const events: string[] = [];
+    await consumeStream('/api/agent/run', {}, event => events.push(event.type));
+    expect(events).toEqual(['run.started', 'run.completed']);
+  });
+
+  test('fails when the stream ends before a final event', async () => {
+    respondWith(
+      '{"type":"run.started","runId":"r1"}\n{"type":"stage.started","stage":"Drafting SQL"}\n',
+    );
+    await expect(consumeStream('/api/agent/run', {}, () => {})).rejects.toThrow('closed before');
+  });
 });
 
 describe('CSV export safety', () => {
@@ -119,4 +190,11 @@ describe('CSV export safety', () => {
     expect(escapeCsvCell(-2)).toBe('"-2"');
     expect(escapeCsvCell('hello "world"')).toBe('"hello ""world"""');
   });
+});
+
+test('keeps a query timeout of 0 (no limit) and defaults only an empty field', () => {
+  const form = { ...initialSetup, dialect: 'sqlite' as const, path: '/tmp/test.sqlite' };
+  expect(makeConnection({ ...form, timeoutMs: '0' }).timeoutMs).toBe(0);
+  expect(makeConnection({ ...form, timeoutMs: '' }).timeoutMs).toBe(30000);
+  expect(() => makeConnection({ ...form, timeoutMs: '500' })).toThrow('Use 0 for no time limit');
 });

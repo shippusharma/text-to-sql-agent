@@ -1,7 +1,6 @@
 import { END, START, StateGraph, StateSchema } from '@langchain/langgraph';
 import { z } from 'zod';
-import { validateSql } from '../../security/sql-policy';
-import type { Dialect } from '../../types';
+import type { SqlValidation } from '../../security/sql-policy';
 import type { Draft } from './state';
 import { looksLikeDatabaseQuestion } from './utils';
 
@@ -26,22 +25,19 @@ const State = new StateSchema({
 
 export function createDraftGraph({
   question,
-  dialect,
-  allowed,
+  check,
   generate,
   onRepair,
 }: {
   question: string;
-  dialect: Dialect;
-  allowed: string[];
+  /** Validates a draft's SQL: the read-only policy, then the database's own plan of it. */
+  check: (sql: string) => Promise<SqlValidation>;
   generate: (rejected?: { sql: string; errors: string[] }) => Promise<Draft>;
   onRepair: () => void;
 }) {
   return new StateGraph(State)
     .addNode('generate', async () => ({ draft: await generate() }))
-    .addNode('check', state => ({
-      validation: validateSql(state.draft.sql, dialect, allowed),
-    }))
+    .addNode('check', async state => ({ validation: await check(state.draft.sql) }))
     .addNode('repairSql', async state => {
       onRepair();
       return {

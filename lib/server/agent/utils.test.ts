@@ -1,13 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  columnListResult,
   extractPastedSql,
+  isColumnListQuestion,
   isGreeting,
+  isRelationshipQuestion,
   isRowCountQuestion,
   isTableListQuestion,
   inferRelationships,
+  relationshipResult,
   relationshipText,
   restrictSchema,
   rowCountResult,
+  schemaText,
+  sqlName,
   tableHint,
 } from './utils';
 
@@ -138,12 +144,97 @@ describe('relationships', () => {
         },
       ],
     };
-    const text = relationshipText(withForeignKey);
+    const text = relationshipText(withForeignKey, 'postgresql');
     expect(text).toContain(
       'Foreign keys (enforced by the database):\npublic.sessions.user_id -> public.users.user_id',
     );
     expect(text).toContain('Likely relationships inferred from column names');
     expect(text.match(/public\.sessions\.user_id/g)).toHaveLength(1);
+  });
+
+  test.each([
+    'How are the tables related to each other?',
+    'Which tables are related to user_mmu?',
+    'Show the foreign keys',
+    'How is the users table connected to sessions?',
+  ])('answers "%s" from the schema', question => {
+    expect(isRelationshipQuestion(question)).toBe(true);
+  });
+
+  test.each([
+    'Which tables are available?',
+    'Show orders related to user 5',
+    'List patients with their relationship to the guardian',
+    'Show records in the users table related to sessions',
+  ])('leaves "%s" to the other handlers', question => {
+    expect(isRelationshipQuestion(question)).toBe(false);
+  });
+
+  test('lists foreign keys and inferred links, narrowed to the tables a question names', () => {
+    const schema = {
+      ...legacy,
+      relationships: [
+        {
+          fromSchema: 'public',
+          fromTable: 'sessions',
+          fromColumn: 'user_id',
+          toSchema: 'public',
+          toTable: 'users',
+          toColumn: 'user_id',
+        },
+      ],
+    };
+    const all = relationshipResult(schema, 'How are the tables related?', 100, 100_000);
+    expect(all.rows[0]).toEqual({
+      from_table: 'public.sessions',
+      from_column: 'user_id',
+      to_table: 'public.users',
+      to_column: 'user_id',
+      source: 'foreign key',
+    });
+    expect(all.rowCount).toBe(5);
+    const mmu = relationshipResult(schema, 'How is mas_mmu related to other tables?', 100, 100_000);
+    expect(mmu.rows.map(row => `${row.from_table}.${row.from_column} ${row.source}`)).toEqual([
+      'public.user_mmu.mmu_id inferred',
+    ]);
+  });
+
+  test.each([
+    'Which columns does the users table have?',
+    'List all the columns in user_mmu',
+    'show me the fields of sessions',
+  ])('lists columns for "%s"', question => {
+    expect(isColumnListQuestion(question)).toBe(true);
+  });
+
+  test.each([
+    'Show the name and email columns from users',
+    'Which column of users has the most nulls?',
+    'Show users rows with columns email',
+  ])('leaves "%s" to the model', question => {
+    expect(isColumnListQuestion(question)).toBe(false);
+  });
+
+  test('lists the columns of the tables a question names', () => {
+    const result = columnListResult(legacy, 'Which columns does mas_role have?', 100, 100_000);
+    expect(result?.rows).toEqual([
+      { schema: 'public', table: 'mas_role', column: 'role_id', type: 'integer' },
+      { schema: 'public', table: 'mas_role', column: 'role_name', type: 'integer' },
+    ]);
+    expect(columnListResult(legacy, 'Which columns does orders have?', 100, 100_000)).toBe(
+      undefined,
+    );
+  });
+
+  test('shows approximate table sizes to the model when known', () => {
+    const text = schemaText(legacy, 'postgresql', [
+      { schema: 'public', table: 'users', rows: 5000 },
+      { schema: 'public', table: 'mas_role', rows: null },
+    ]);
+    expect(text).toContain(
+      'public.users(user_id:integer, role_id:integer, administrative_sex_id:integer, email:integer) ~5000 rows',
+    );
+    expect(text).toContain('public.mas_role(role_id:integer, role_name:integer)\n');
   });
 
   test('explains when nothing can be inferred', () => {
@@ -152,7 +243,9 @@ describe('relationships', () => {
       relationships: [],
       tables: [{ name: 'notes', columns: columns('id', 'body') }],
     };
-    expect(relationshipText(schema)).toContain('No relationships were discovered or inferred');
+    expect(relationshipText(schema, 'postgresql')).toContain(
+      'No relationships were discovered or inferred',
+    );
   });
 });
 
@@ -213,5 +306,31 @@ describe('restrictSchema', () => {
     const restricted = restrictSchema(schema, ['public.users', 'orders']);
     expect(restricted.tables.map(table => table.name)).toEqual(['users', 'orders']);
     expect(restricted.relationships).toHaveLength(1);
+  });
+});
+
+describe('names in the prompt', () => {
+  test('quotes names the database would otherwise fold or misread', () => {
+    expect(sqlName('users', 'postgresql')).toBe('users');
+    expect(sqlName('Doctor', 'postgresql')).toBe('"Doctor"');
+    expect(sqlName('firstName', 'postgresql')).toBe('"firstName"');
+    expect(sqlName('user', 'postgresql')).toBe('"user"');
+    expect(sqlName('firstName', 'mysql')).toBe('firstName');
+    expect(sqlName('order date', 'mysql')).toBe('`order date`');
+    expect(sqlName('Order', 'sqlite')).toBe('"Order"');
+  });
+
+  test('infers camelCase keys and shows relationships with quoted names', () => {
+    const schema = {
+      fingerprint: 'x',
+      relationships: [],
+      tables: [
+        { schema: 'public', name: 'Doctor', columns: [{ name: 'specialityId', type: 'integer' }] },
+        { schema: 'public', name: 'mas_speciality', columns: [{ name: 'id', type: 'integer' }] },
+      ],
+    };
+    expect(relationshipText(schema, 'postgresql')).toContain(
+      'public."Doctor"."specialityId" -> public.mas_speciality.id',
+    );
   });
 });

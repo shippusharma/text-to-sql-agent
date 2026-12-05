@@ -16,22 +16,42 @@ Open <http://localhost:3000> for the product overview, or go straight to
 and choose a passphrase. Connection details and chat history are encrypted in your browser with that
 passphrase.
 
+### Docker
+
+```bash
+docker compose up -d --build   # http://localhost:3000
+```
+
+- Databases on your machine are reached as `host.docker.internal`, not `localhost`.
+- SQLite files go in `./data` and are entered as `/data/<file>`.
+- `APP_PORT` changes the host port, and `APP_HOST=0.0.0.0` publishes beyond this machine (set
+  `APP_BASIC_AUTH` first). Other settings are read from `.env`.
+
 ## How a question is answered
 
 1. The server reads the database schema (cached for one minute) and sends it, along with your
    question, the optional database description from setup, and the earlier questions and SQL of
    the same conversation (never query results), to the model (any OpenAI-compatible endpoint).
    Foreign keys are included; for databases without them, likely joins are inferred from column
-   names such as `role_id`.
-2. The draft SQL goes through the safety check in `lib/security/sql-policy.ts`. If it fails, the
-   model gets the errors and up to two attempts to correct it.
+   names such as `role_id`. On PostgreSQL and MySQL each table also carries its approximate row
+   count from the database statistics, so the model knows which tables are large.
+2. The draft SQL goes through the safety check in `lib/security/sql-policy.ts`. Safe SQL is then
+   planned by the database (`EXPLAIN`; SQLite compiles it), which reads no rows but catches unknown
+   tables or columns, missing quotes and broken joins. A join whose `ON` condition never uses the
+   joined table is also refused, because it multiplies every total. On any of these, the model gets
+   the errors and up to two attempts to correct it.
 3. You see the SQL and approve, edit or reject it. Edited SQL is checked again, and problems are
    shown on the approval card.
-4. The approved query runs in a read-only transaction with a statement timeout, capped at the
-   configured row and response-size limits.
+4. The approved query runs in a read-only transaction with the configured query timeout, capped at
+   the configured row and response-size limits. A timeout of `0` lets long queries run until they
+   finish; **Stop** cancels the query on the database server (PostgreSQL and MySQL). SQLite queries
+   run in a separate process, so a long one never holds up the server, and that process is ended at
+   the time limit or on **Stop**.
 
 Pasting SQL directly (optionally in a ` ```sql ` fence) skips the model and goes straight to
-approval.
+approval. Questions about which tables exist, which columns a table has, how many rows each table has, or
+how the tables are related are answered from the schema and table statistics, without the model or
+a query.
 
 ## Safety model
 
@@ -84,8 +104,11 @@ lib/security/       SQL policy and browser vault encryption
 lib/server/agent/   Question handling, approvals, prompts, model calls
 lib/server/db.ts    Database drivers, schema introspection, read-only execution
 proxy.ts            Optional Basic auth
+Dockerfile          Standalone production image (compose.yaml runs it)
 ```
 
 ## Known limitations
 
 - Only OpenAI-compatible model providers are supported.
+- MySQL 8 signs in with `caching_sha2_password`, which needs **Use SSL** turned on (turn off
+  certificate verification for the server's default self-signed certificate).

@@ -178,6 +178,7 @@ export default function SetupScreen(props: {
                     onChange={event => setDatabaseValue('description', event.target.value)}
                     placeholder='Orders and customers for the EU storefront. Amounts are in cents.'
                     rows={2}
+                    maxLength={240}
                   />
                 </Field>
               </div>
@@ -316,7 +317,11 @@ export default function SetupScreen(props: {
                   />
                 </Field>
                 <div className='field-grid'>
-                  <Field label='Query timeout (ms)' error={props.dbFieldErrors.timeoutMs}>
+                  <Field
+                    label='Query timeout (ms)'
+                    hint='0 means no time limit'
+                    error={props.dbFieldErrors.timeoutMs}
+                  >
                     <input
                       className='input'
                       value={setup.timeoutMs}
