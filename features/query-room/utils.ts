@@ -348,8 +348,9 @@ export function exportCsv(result: QueryResult) {
   const rows = result.rows.map(row =>
     result.columns.map(column => escapeCsvCell(row[column.name])).join(','),
   );
+  // The byte order mark makes Excel read the file as UTF-8, so non-English text is not garbled.
   downloadBlob(
-    new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' }),
+    new Blob(['\uFEFF', [header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' }),
     'query-results.csv',
   );
 }

@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  columnListResult,
   extractPastedSql,
+  isColumnListQuestion,
   isGreeting,
   isRelationshipQuestion,
   isRowCountQuestion,
@@ -10,6 +12,7 @@ import {
   relationshipText,
   restrictSchema,
   rowCountResult,
+  schemaText,
   sqlName,
   tableHint,
 } from './utils';
@@ -194,6 +197,44 @@ describe('relationships', () => {
     expect(mmu.rows.map(row => `${row.from_table}.${row.from_column} ${row.source}`)).toEqual([
       'public.user_mmu.mmu_id inferred',
     ]);
+  });
+
+  test.each([
+    'Which columns does the users table have?',
+    'List all the columns in user_mmu',
+    'show me the fields of sessions',
+  ])('lists columns for "%s"', question => {
+    expect(isColumnListQuestion(question)).toBe(true);
+  });
+
+  test.each([
+    'Show the name and email columns from users',
+    'Which column of users has the most nulls?',
+    'Show users rows with columns email',
+  ])('leaves "%s" to the model', question => {
+    expect(isColumnListQuestion(question)).toBe(false);
+  });
+
+  test('lists the columns of the tables a question names', () => {
+    const result = columnListResult(legacy, 'Which columns does mas_role have?', 100, 100_000);
+    expect(result?.rows).toEqual([
+      { schema: 'public', table: 'mas_role', column: 'role_id', type: 'integer' },
+      { schema: 'public', table: 'mas_role', column: 'role_name', type: 'integer' },
+    ]);
+    expect(columnListResult(legacy, 'Which columns does orders have?', 100, 100_000)).toBe(
+      undefined,
+    );
+  });
+
+  test('shows approximate table sizes to the model when known', () => {
+    const text = schemaText(legacy, 'postgresql', [
+      { schema: 'public', table: 'users', rows: 5000 },
+      { schema: 'public', table: 'mas_role', rows: null },
+    ]);
+    expect(text).toContain(
+      'public.users(user_id:integer, role_id:integer, administrative_sex_id:integer, email:integer) ~5000 rows',
+    );
+    expect(text).toContain('public.mas_role(role_id:integer, role_name:integer)\n');
   });
 
   test('explains when nothing can be inferred', () => {

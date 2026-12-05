@@ -45,7 +45,8 @@ export function boundRows(
     // BigInt values cannot be sent as JSON, so they are converted to strings.
     rows: kept.map(row => JSON.parse(serialize(row)) as Record<string, unknown>),
     rowCount: kept.length,
-    truncated: kept.length < rows.length,
+    // Reaching maxRows also counts: the SQL was limited to maxRows, so more rows may exist.
+    truncated: kept.length < rows.length || kept.length === maxRows,
     durationMs,
   };
 }

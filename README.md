@@ -33,7 +33,8 @@ docker compose up -d --build   # http://localhost:3000
    question, the optional database description from setup, and the earlier questions and SQL of
    the same conversation (never query results), to the model (any OpenAI-compatible endpoint).
    Foreign keys are included; for databases without them, likely joins are inferred from column
-   names such as `role_id`.
+   names such as `role_id`. On PostgreSQL and MySQL each table also carries its approximate row
+   count from the database statistics, so the model knows which tables are large.
 2. The draft SQL goes through the safety check in `lib/security/sql-policy.ts`. Safe SQL is then
    planned by the database (`EXPLAIN`; SQLite compiles it), which reads no rows but catches unknown
    tables or columns, missing quotes and broken joins. A join whose `ON` condition never uses the
@@ -48,8 +49,9 @@ docker compose up -d --build   # http://localhost:3000
    the time limit or on **Stop**.
 
 Pasting SQL directly (optionally in a ` ```sql ` fence) skips the model and goes straight to
-approval. Questions about which tables exist, how many rows each table has, or how the tables are
-related are answered from the schema and table statistics, without the model or a query.
+approval. Questions about which tables exist, which columns a table has, how many rows each table has, or
+how the tables are related are answered from the schema and table statistics, without the model or
+a query.
 
 ## Safety model
 

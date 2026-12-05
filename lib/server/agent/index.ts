@@ -8,8 +8,10 @@ import {
 } from '../../security/sql-policy';
 import type { ConnectionProfile, ModelProfile, QueryResult } from '../../types';
 import {
+  columnListResult,
   createDraft,
   extractPastedSql,
+  isColumnListQuestion,
   isRelationshipQuestion,
   isRowCountQuestion,
   isTableListQuestion,
@@ -173,6 +175,15 @@ export async function runAgent(input: AgentInput, emit: AgentEmit, signal?: Abor
     return;
   }
 
+  const columnList = isColumnListQuestion(input.question)
+    ? columnListResult(availableSchema, input.question, maxRows, maxResponseBytes)
+    : undefined;
+  if (columnList) {
+    emit({ type: 'stage.started', stage: 'Preparing results' });
+    emitResult(columnList, emit);
+    return;
+  }
+
   if (isTableListQuestion(input.question)) {
     emit({ type: 'stage.started', stage: 'Preparing results' });
     emitResult(tableCatalogResult(availableSchema, maxRows, maxResponseBytes), emit);
@@ -180,6 +191,15 @@ export async function runAgent(input: AgentInput, emit: AgentEmit, signal?: Abor
   }
 
   emit({ type: 'stage.started', stage: 'Drafting SQL' });
+  // Planner statistics (instant on PostgreSQL and MySQL) tell the model which tables are large.
+  // SQLite has none, and counting would scan every table, so its tables are sent without sizes.
+  const rowCounts =
+    dialect === 'sqlite'
+      ? undefined
+      : await tableRowCounts(input.connection, signal).then(
+          sizes => sizes.counts,
+          () => undefined,
+        );
   const graph = createDraftGraph({
     question: input.question,
     check: async sql => {
@@ -200,6 +220,7 @@ export async function runAgent(input: AgentInput, emit: AgentEmit, signal?: Abor
         signal,
         history: input.history,
         rejected,
+        rowCounts,
       }),
     onRepair: () => emit({ type: 'stage.started', stage: 'Correcting SQL' }),
   });

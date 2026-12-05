@@ -205,6 +205,15 @@ export function isRelationshipQuestion(question: string) {
   );
 }
 
+/** "Which columns does the users table have?" Answered from the schema for the tables it names. */
+export function isColumnListQuestion(question: string) {
+  return (
+    /\b(what|which|list|show|get|give)(\s+(me|all|the|are|available))*\s+(columns|fields)\b/i.test(
+      question,
+    ) && !/\b(rows?|records?|data|values?|nulls?|distinct|count)\b/i.test(question)
+  );
+}
+
 type CatalogRow = Record<string, unknown> & { schema: string | null };
 
 /** Builds a catalog result, leaving out the schema column when no table has one (SQLite). */
@@ -406,10 +415,7 @@ export function relationshipResult(
   maxRows: number,
   maxResponseBytes: number,
 ) {
-  const words = new Set(question.toLowerCase().match(/\w+/g));
-  const named = new Set(
-    schema.tables.map(table => table.name.toLowerCase()).filter(name => words.has(name)),
-  );
+  const named = new Set(namedTables(schema, question).map(table => table.name.toLowerCase()));
   const fullName = (schemaName: string | undefined, table: string) =>
     schemaName ? `${schemaName}.${table}` : table;
   const rows = [
@@ -439,12 +445,63 @@ export function relationshipResult(
   );
 }
 
+/** Tables whose name appears as a word in the question. */
+function namedTables(schema: SchemaSnapshot, question: string) {
+  const words = new Set(question.toLowerCase().match(/\w+/g));
+  return schema.tables.filter(table => words.has(table.name.toLowerCase()));
+}
+
+/** The columns of the tables a question names, or undefined when it names none. */
+export function columnListResult(
+  schema: SchemaSnapshot,
+  question: string,
+  maxRows: number,
+  maxResponseBytes: number,
+) {
+  const tables = namedTables(schema, question);
+  if (!tables.length) return undefined;
+  return catalogResult(
+    tables.flatMap(table =>
+      table.columns.map(column => ({
+        schema: table.schema ?? null,
+        table: table.name,
+        column: column.name,
+        type: column.type,
+      })),
+    ),
+    ['schema', 'table', 'column', 'type'].map(name => ({ name, type: 'text' })),
+    maxRows,
+    maxResponseBytes,
+  );
+}
+
+/**
+ * The schema as the model sees it: one line per table with names written as SQL needs them and,
+ * when known, the table's approximate size.
+ */
+export function schemaText(schema: SchemaSnapshot, dialect: Dialect, rowCounts?: TableRowCount[]) {
+  const sizes = new Map(
+    rowCounts?.map(count => [`${count.schema ?? ''}.${count.table}`, count.rows]),
+  );
+  return schema.tables
+    .map(table => {
+      const columns = table.columns
+        .map(column => `${sqlName(column.name, dialect)}:${column.type}`)
+        .join(', ');
+      const rows = sizes.get(`${table.schema ?? ''}.${table.name}`);
+      return `${qualifiedName(table.schema, table.name, dialect)}(${columns})${typeof rows === 'number' ? ` ~${rows} rows` : ''}`;
+    })
+    .join('\n');
+}
+
 export type DraftOptions = {
   signal?: AbortSignal;
   /** Earlier questions in this conversation and the SQL that answered them (never results). */
   history?: HistoryTurn[];
   /** A previously rejected attempt, sent back so the model can correct it. */
   rejected?: { sql: string; errors: string[] };
+  /** Approximate rows per table, shown to the model next to each table. */
+  rowCounts?: TableRowCount[];
 };
 
 export async function createDraft(
@@ -452,17 +509,10 @@ export async function createDraft(
   modelProfile: ModelProfile,
   connection: ConnectionProfile,
   schema: SchemaSnapshot,
-  { signal, rejected, history }: DraftOptions = {},
+  { signal, rejected, history, rowCounts }: DraftOptions = {},
 ): Promise<Draft> {
   const model = createDraftModel(modelProfile);
   const { dialect } = connection;
-
-  const schemaText = schema.tables
-    .map(
-      table =>
-        `${qualifiedName(table.schema, table.name, dialect)}(${table.columns.map(column => `${sqlName(column.name, dialect)}:${column.type}`).join(', ')})`,
-    )
-    .join('\n');
 
   const messages: Array<[string, string]> = [
     [
@@ -470,7 +520,7 @@ export async function createDraft(
       buildSystemPrompt({
         connection,
         likelyDatabaseQuestion: looksLikeDatabaseQuestion(question),
-        schemaText,
+        schemaText: schemaText(schema, dialect, rowCounts),
         relationshipText: relationshipText(schema, dialect),
       }),
     ],

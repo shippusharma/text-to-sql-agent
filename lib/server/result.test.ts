@@ -35,6 +35,10 @@ describe('boundRows', () => {
     expect(result.truncated).toBe(true);
   });
 
+  test('flags a result that reaches the row limit, since the SQL was limited to it', () => {
+    expect(boundRows([{ id: 1 }, { id: 2 }], columns, 2, 10_000, 0).truncated).toBe(true);
+  });
+
   test('truncates at the response size limit', () => {
     const rows = Array.from({ length: 100 }, (_, id) => ({ id, text: 'x'.repeat(100) }));
     const result = boundRows(rows, columns, 1000, 1_000, 0);

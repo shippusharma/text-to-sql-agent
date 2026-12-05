@@ -143,8 +143,13 @@ function runSqlite(profile: SqliteProfile, statements: string[], signal?: AbortS
   });
 }
 
+// date, timestamp, timestamptz, interval and their arrays are returned as the database writes them.
+// node-postgres would parse them into JavaScript dates in the server's time zone and send them as
+// UTC, so east of UTC a DATE showed the previous day and a TIMESTAMP a shifted time.
+const PG_TEXT_TYPES = new Set([1082, 1114, 1184, 1186, 1182, 1115, 1185, 1187]);
+
 async function openPostgres(profile: PostgresProfile) {
-  const { Client } = await import('pg');
+  const { Client, types } = await import('pg');
   const client = new Client({
     host: profile.host,
     port: profile.port,
@@ -155,6 +160,10 @@ async function openPostgres(profile: PostgresProfile) {
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
     // A client-side backstop a little after statement_timeout; none when there is no time limit.
     query_timeout: profile.timeoutMs ? profile.timeoutMs + 5_000 : undefined,
+    types: {
+      getTypeParser: (oid, format) =>
+        PG_TEXT_TYPES.has(oid) ? (value: string) => value : types.getTypeParser(oid, format),
+    },
   });
   await client.connect();
   return client;
@@ -171,6 +180,10 @@ async function openMysql(profile: MysqlProfile) {
       password: profile.password,
       ssl: profile.ssl ? { rejectUnauthorized: profile.sslRejectUnauthorized } : undefined,
       connectTimeout: CONNECT_TIMEOUT_MS,
+      // Dates as the database writes them (not shifted through the server's time zone), and
+      // BIGINT values beyond JavaScript's safe range as exact strings.
+      dateStrings: true,
+      supportBigNumbers: true,
     });
   } catch (error) {
     // MySQL 8's default sign-in needs TLS whenever the server has no cached login for the user
@@ -521,15 +534,18 @@ const SQL_ERROR_CLASSES = ['22', '23', '0A', '42'];
 
 function sqlErrorMessage(error: unknown, dialect: ConnectionProfile['dialect']) {
   if (!error || typeof error !== 'object') return undefined;
-  const { code, sqlState, message } = error as {
+  const { code, sqlState, message, hint } = error as {
     code?: unknown;
     sqlState?: unknown;
     message?: unknown;
+    hint?: unknown;
   };
   if (typeof message !== 'string') return undefined;
   if (dialect === 'sqlite') return code === 'SQLITE_ERROR' ? message : undefined;
   const state = String((dialect === 'mysql' ? sqlState : code) ?? '');
-  return SQL_ERROR_CLASSES.some(prefix => state.startsWith(prefix)) ? message : undefined;
+  if (!SQL_ERROR_CLASSES.some(prefix => state.startsWith(prefix))) return undefined;
+  // PostgreSQL's hint often names the right column, e.g. `Perhaps you meant "patients.firstName"`.
+  return typeof hint === 'string' ? `${message}. ${hint}` : message;
 }
 
 /**
